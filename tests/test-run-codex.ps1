@@ -50,6 +50,11 @@ function Assert-NotContains([string]$Name, [string]$Needle, [string]$Haystack) {
 }
 
 try {
+  if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command python -ErrorAction SilentlyContinue)) {
+    & node --test (Join-Path $PSScriptRoot "test-console-windows.mjs")
+    Assert-Eq "Windows console regression tests" "0" "$LASTEXITCODE"
+  }
+
   $mockBin = Join-Path $tmpRoot "bin"
   New-Item -ItemType Directory -Path $mockBin -Force | Out-Null
   $argsLog = Join-Path $tmpRoot "mock_args.log"

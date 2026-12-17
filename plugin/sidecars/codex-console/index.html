@@ -2071,9 +2071,11 @@
     const def = data.defaults || {};
 
     const authAlert = document.getElementById("authAlert");
-    if (data.auth && data.auth.loggedIn === false) {
+    if (data.auth && data.auth.loggedIn !== true && data.auth.checkedAt) {
       authAlert.style.display = "block";
-      authAlert.textContent = "Codex CLI 未登录：" + (data.auth.text || "请在终端运行 codex login");
+      authAlert.textContent = data.auth.loggedIn === false
+        ? "Codex CLI 未登录，请在终端运行 codex login"
+        : data.auth.text;
     } else {
       authAlert.style.display = "none";
     }
