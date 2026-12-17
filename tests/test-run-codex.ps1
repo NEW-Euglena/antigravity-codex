@@ -232,6 +232,47 @@ respect_system_proxy = true
   Assert-NotContains "no <USER_HOME> left in rules/AGENTS.md" "<USER_HOME>" $installedRules
   Assert-Contains "synced live options into rules/AGENTS.md" "gpt-6.2-sol (GPT-6.2-Sol)" $installedRules
 
+  Assert-NotContains "Windows examples use native parameter names" "--conv-id" $installedSkill
+  if (Get-Command python -ErrorAction SilentlyContinue) {
+    $pickerHome = Join-Path $tmpRoot "picker_home"
+    New-Item -ItemType Directory -Path $pickerHome | Out-Null
+    $oldEncoding = $env:PYTHONIOENCODING
+    try {
+      $env:CODEX_HOME = $pickerHome
+      $env:PYTHONIOENCODING = "gbk"
+      $fixture = @"
+import sqlite3, sys
+db, ws = sys.argv[1:3]
+c = sqlite3.connect(db)
+c.execute("CREATE TABLE threads(id, cwd, title, updated_at, archived)")
+c.execute("CREATE TABLE project_roots(project_id, path, position)")
+c.execute("CREATE TABLE projects(id, name, position)")
+c.execute("INSERT INTO projects VALUES(1, 'project', 0)")
+c.execute("INSERT INTO project_roots VALUES(1, ?, 0)", (ws,))
+c.execute("INSERT INTO threads VALUES('s1', ?, '中文标题', 1, 0)", (sys.argv[3],))
+c.execute("INSERT INTO threads VALUES('s2', ?, 'Other', 2, 0)", (ws+'-other',))
+c.commit()
+"@
+      & python -c $fixture (Join-Path $pickerHome "state_5.sqlite") $workspace ("\\?\" + $workspace)
+      $sessions = (& pwsh -NoProfile -File $runner list-sessions $workspace) -join "`n"
+      Assert-Contains "extended Windows path resolves the original title" "中文标题" $sessions
+      Assert-NotContains "exclude sibling workspace" "s2 |" $sessions
+      $outside = (& pwsh -NoProfile -File $runner list-sessions -Unassigned) -join "`n"
+      Assert-Contains "unassigned retains unrelated sessions" "s2 |" $outside
+      Assert-NotContains "project history stays assigned" "s1 |" $outside
+      $cache = @{ models = @(1..100 | ForEach-Object { @{slug="example-$_"; display_name="model-$_"; visibility="list"} }) }
+      $cache | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $pickerHome "models_cache.json")
+      $installedDir = Join-Path $fakeHome ".gemini\config\plugins\codex-collaborator"
+      & pwsh -NoProfile -File (Join-Path $installedDir "skills\codex\scripts\run-codex.ps1") sync-options | Out-Null
+      $body = (Get-Content (Join-Path $installedDir "skills\codex\SKILL.md") -Raw) -replace '(?s)^---\r?\n.*?\r?\n---\r?\n', ''
+      Assert-Eq "large catalog fits skill budget" "True" "$([Text.Encoding]::UTF8.GetByteCount($body) -le 24000)"
+      Assert-Contains "review phase retained" "Phase 4" $body
+    } finally {
+      $env:CODEX_HOME = $codexHome1
+      $env:PYTHONIOENCODING = $oldEncoding
+    }
+  }
+
   Write-Output "=== Test 6: Shared workspace (init-shared & fork) ==="
   $sharedWs = Join-Path $tmpRoot "shared_ws"
   New-Item -ItemType Directory -Path $sharedWs -Force | Out-Null

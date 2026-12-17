@@ -202,6 +202,7 @@ function Get-CodexProjectLines {
   if (-not $pyCmd) { return @() }
   $pyCode = @'
 import sqlite3, sys
+sys.stdout.reconfigure(encoding="utf-8")
 try:
     try:
         conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
@@ -234,6 +235,11 @@ function Get-CodexProjectSessionLines {
   if (-not $pyCmd) { return @() }
   $pyCode = @'
 import datetime, os, sqlite3, sys
+sys.stdout.reconfigure(encoding="utf-8")
+def workspace_key(p):
+    if p and p.startswith("\\\\?\\") and p[5:6] == ":":
+        p = p[4:]
+    return os.path.normcase((p or "").rstrip("\\/"))
 try:
     try:
         conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
@@ -245,6 +251,7 @@ try:
     if "threads" not in tables:
         conn.close()
         sys.exit(0)
+    conn.create_function("workspace_key", 1, workspace_key)
     cols = {r[1] for r in cur.execute("PRAGMA table_info(threads)").fetchall()}
     title_expr = "COALESCE(NULLIF(name, ''), NULLIF(title, ''), preview, '')" if "name" in cols else "COALESCE(NULLIF(title, ''), preview, '')"
     ts_expr = "COALESCE(NULLIF(recency_at, 0), updated_at)" if "recency_at" in cols else "updated_at"
@@ -261,14 +268,14 @@ try:
         """).fetchall()
         for r in cur.execute("SELECT path FROM project_roots").fetchall():
             if r and r[0]:
-                proj_paths.add(r[0].rstrip("\\/"))
-                proj_paths.add(os.path.realpath(r[0]).rstrip("\\/"))
+                proj_paths.add(workspace_key(r[0]))
+                proj_paths.add(workspace_key(os.path.realpath(r[0])))
     all_active = cur.execute(
         f"SELECT id, {ts_expr}, COALESCE(cwd, ''), {title_expr} FROM threads WHERE archived = 0 {model_filter} ORDER BY {ts_expr} DESC"
     ).fetchall()
     unassigned_rows = [
         (sid, ts, cwd_val, title) for sid, ts, cwd_val, title in all_active
-        if (cwd_val or "").rstrip("\\/") not in proj_paths and (os.path.realpath(cwd_val).rstrip("\\/") if cwd_val else "") not in proj_paths
+        if workspace_key(cwd_val) not in proj_paths and (workspace_key(os.path.realpath(cwd_val)) if cwd_val else "") not in proj_paths
     ]
     if unassigned_rows:
         print("  - __unassigned__:")
@@ -281,12 +288,12 @@ try:
         if not pname or not ppath: continue
         norm = os.path.realpath(ppath).rstrip("\\/")
         total = cur.execute(
-            f"SELECT COUNT(*) FROM threads WHERE archived = 0 {model_filter} AND (rtrim(rtrim(cwd, '/'), '\\') = ? OR rtrim(rtrim(cwd, '/'), '\\') = ?)",
-            (ppath.rstrip("\\/"), norm),
+            f"SELECT COUNT(*) FROM threads WHERE archived = 0 {model_filter} AND workspace_key(cwd) IN (?, ?)",
+            (workspace_key(ppath), workspace_key(norm)),
         ).fetchone()[0]
         rows = cur.execute(
-            f"SELECT id, {ts_expr}, {title_expr} FROM threads WHERE archived = 0 {model_filter} AND (rtrim(rtrim(cwd, '/'), '\\') = ? OR rtrim(rtrim(cwd, '/'), '\\') = ?) ORDER BY {ts_expr} DESC LIMIT 15",
-            (ppath.rstrip("\\/"), norm),
+            f"SELECT id, {ts_expr}, {title_expr} FROM threads WHERE archived = 0 {model_filter} AND workspace_key(cwd) IN (?, ?) ORDER BY {ts_expr} DESC LIMIT 15",
+            (workspace_key(ppath), workspace_key(norm)),
         ).fetchall()
         if rows:
             print(f"  - {pname}:")
@@ -359,8 +366,13 @@ function Sync-CodexOptionsIntoSkill {
     $content = Get-Content -LiteralPath $targetPath -Raw -Encoding UTF8
     if ($content -notmatch "<!-- CODEX_LIVE_OPTIONS_START -->" -or $content -notmatch "<!-- CODEX_LIVE_OPTIONS_END -->") { continue }
     $block = (Get-CodexOptionsLines -IncludeSessions $entry.IncludeSessions) -join "`n"
+    $pattern = "<!-- CODEX_LIVE_OPTIONS_START -->[\s\S]*?<!-- CODEX_LIVE_OPTIONS_END -->"
     $replacement = "<!-- CODEX_LIVE_OPTIONS_START -->`n$block`n<!-- CODEX_LIVE_OPTIONS_END -->"
-    $updated = [regex]::Replace($content, "<!-- CODEX_LIVE_OPTIONS_START -->[\s\S]*?<!-- CODEX_LIVE_OPTIONS_END -->", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $replacement })
+    $updated = [regex]::Replace($content, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $replacement })
+    # Antigravity 只加载前 24000 字节正文。选项过多时保留流程，通过控制台查看完整选项。
+    if ($entry.IncludeSessions -and [Text.Encoding]::UTF8.GetByteCount(($updated -replace '(?s)^---\r?\n.*?\r?\n---\r?\n', '')) -gt 24000) {
+      $updated = [regex]::Replace($content, $pattern, "<!-- CODEX_LIVE_OPTIONS_START -->`n完整选项见右侧控制台。`n<!-- CODEX_LIVE_OPTIONS_END -->")
+    }
     [System.IO.File]::WriteAllText($targetPath, $updated, [System.Text.UTF8Encoding]::new($false))
   }
 }
@@ -1024,6 +1036,11 @@ if ($Mode -eq "list-sessions") {
   if ($pyCmd) {
     $pyCode = @'
 import datetime, os, sqlite3, sys
+sys.stdout.reconfigure(encoding="utf-8")
+def workspace_key(p):
+    if p and p.startswith("\\\\?\\") and p[5:6] == ":":
+        p = p[4:]
+    return os.path.normcase((p or "").rstrip("\\/"))
 db_path, raw_target, limit, offset, list_mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 cwd_target = "" if list_mode != "ws" else os.path.realpath(raw_target).rstrip("\\/")
 try:
@@ -1043,6 +1060,7 @@ if miss_cols:
     conn.close()
     print(f"WARN: state_5.sqlite schema incompatible (missing threads columns: {','.join(miss_cols)}); degraded to current workspace mode")
     sys.exit(0)
+conn.create_function("workspace_key", 1, workspace_key)
 title_parts = [f"NULLIF({c}, '')" for c in ("name", "title", "preview") if c in cols]
 title_expr = f"COALESCE({', '.join(title_parts)}, '')" if title_parts else "''"
 model_expr = "COALESCE(model, '')" if "model" in cols else "''"
@@ -1053,14 +1071,14 @@ if list_mode == "unassigned":
     if "project_roots" in tables:
         for r in cur.execute("SELECT path FROM project_roots").fetchall():
             if r and r[0]:
-                proj_paths.add(r[0].rstrip("\\/"))
-                proj_paths.add(os.path.realpath(r[0]).rstrip("\\/"))
+                proj_paths.add(workspace_key(r[0]))
+                proj_paths.add(workspace_key(os.path.realpath(r[0])))
     all_rows = cur.execute(
         f"SELECT id, {ts_expr}, {model_expr}, COALESCE(cwd, ''), {title_expr} FROM threads WHERE archived = 0 {model_filter} ORDER BY {ts_expr} DESC"
     ).fetchall()
     filtered = [
         (sid, ts, model, cwd_val, title) for sid, ts, model, cwd_val, title in all_rows
-        if (cwd_val or "").rstrip("\\/") not in proj_paths and (os.path.realpath(cwd_val).rstrip("\\/") if cwd_val else "") not in proj_paths
+        if workspace_key(cwd_val) not in proj_paths and (workspace_key(os.path.realpath(cwd_val)) if cwd_val else "") not in proj_paths
     ]
     conn.close()
     total = len(filtered)
@@ -1093,12 +1111,12 @@ elif list_mode == "all":
             print(f"... (more: {remaining}, next_offset: {offset + len(rows)}, total: {total})")
 else:
     total = cur.execute(
-        f"SELECT COUNT(*) FROM threads WHERE archived = 0 {model_filter} AND rtrim(rtrim(cwd, '/'), '\\') = ?",
-        (cwd_target,),
+        f"SELECT COUNT(*) FROM threads WHERE archived = 0 {model_filter} AND workspace_key(cwd) = ?",
+        (workspace_key(cwd_target),),
     ).fetchone()[0]
     cur.execute(
-        f"SELECT id, {ts_expr}, {model_expr}, {title_expr} FROM threads WHERE archived = 0 {model_filter} AND rtrim(rtrim(cwd, '/'), '\\') = ? ORDER BY {ts_expr} DESC LIMIT ? OFFSET ?",
-        (cwd_target, limit, offset),
+        f"SELECT id, {ts_expr}, {model_expr}, {title_expr} FROM threads WHERE archived = 0 {model_filter} AND workspace_key(cwd) = ? ORDER BY {ts_expr} DESC LIMIT ? OFFSET ?",
+        (workspace_key(cwd_target), limit, offset),
     )
     rows = cur.fetchall()
     conn.close()
@@ -1143,6 +1161,7 @@ if ($Mode -eq "show-session") {
   }
   $pyCode = @'
 import json, os, sqlite3, sys, time
+sys.stdout.reconfigure(encoding="utf-8")
 db_path, sid, max_turns = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
