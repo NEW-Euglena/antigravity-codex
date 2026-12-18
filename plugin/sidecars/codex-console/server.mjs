@@ -24,9 +24,10 @@ function readHtml() {
 
 function execAsync(cmd, args, timeoutMs = 2500) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd: os.homedir(), timeout: timeoutMs, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd: os.homedir(), windowsHide: true, timeout: timeoutMs, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
       resolve({
         ok: !err,
+        code: err?.code,
         stdout: (stdout || "").toString().trim(),
         stderr: (stderr || "").toString().trim(),
       });
@@ -298,14 +299,17 @@ function refreshCodexAuthInBackground() {
       const codexBin = resolveCodexBinary();
       const res = await execAsync(codexBin, ["login", "status"]);
       const combined = [res.stdout, res.stderr].filter(Boolean).join(" ").trim();
-      const loggedIn = res.ok && /logged in/i.test(combined);
-      cachedAuth = {
-        checkedAt: Date.now(),
-        loggedIn,
-        text: loggedIn ? combined : (combined || "未检测到 Codex CLI 或尚未登录"),
-      };
+      // 仅明确的未登录响应才显示登录提示，启动错误和超时单独报告。
+      if (res.ok) {
+        cachedAuth = { checkedAt: Date.now(), loggedIn: true, text: "已登录" };
+      } else if (/\bnot logged in\b/i.test(combined)) {
+        cachedAuth = { checkedAt: Date.now(), loggedIn: false, text: "请在终端运行 codex login" };
+      } else {
+        const text = res.code === "ENOENT" ? "未找到 Codex CLI，请检查 PATH 或 CODEX_BIN" : "无法检查 Codex CLI 登录状态，请运行 codex login status";
+        cachedAuth = { checkedAt: Date.now(), loggedIn: null, text };
+      }
     } catch {
-      cachedAuth = { checkedAt: Date.now(), loggedIn: null, text: "" };
+      cachedAuth = { checkedAt: Date.now(), loggedIn: null, text: "无法检查 Codex CLI 登录状态" };
     } finally {
       authCheckInFlight = false;
     }
@@ -314,7 +318,7 @@ function refreshCodexAuthInBackground() {
 
 async function checkCodexAuth() {
   const now = Date.now();
-  if (now - cachedAuth.checkedAt >= 60_000 || cachedAuth.loggedIn === null) {
+  if (now - cachedAuth.checkedAt >= (cachedAuth.loggedIn === null ? 10_000 : 60_000)) {
     refreshCodexAuthInBackground();
   }
   return cachedAuth;
@@ -929,7 +933,7 @@ function readPickerOptions(forceFresh = false) {
       "  p.pop('_pos', None)",
       "  p.pop('_latest', None)",
       "conn.close()",
-      "print(json.dumps({'projects': projects, 'unassigned': unassigned}, ensure_ascii=False))",
+      "print(json.dumps({'projects': projects, 'unassigned': unassigned}))",
     ].join("\n");
     for (const pyBin of (process.platform === "win32" ? ["python", "python3"] : ["python3", "/usr/bin/python3"])) {
       try {
@@ -976,17 +980,18 @@ function readPickerSessions(workspacePath, modeFlag) {
     "  rows = cur.execute(f\"SELECT id, {ts_expr}, COALESCE(cwd, ''), {title_expr} FROM threads WHERE archived = 0 {m_flt} ORDER BY {ts_expr} DESC LIMIT 500\").fetchall()",
     "else:",
     "  norm = os.path.realpath(ws).rstrip('\\\\/')",
-    "  rows = cur.execute(f\"SELECT id, {ts_expr}, COALESCE(cwd, ''), {title_expr} FROM threads WHERE archived = 0 {m_flt} AND (rtrim(rtrim(cwd, '/'), '\\\\') = ? OR rtrim(rtrim(cwd, '/'), '\\\\') = ?) ORDER BY {ts_expr} DESC LIMIT 500\", (ws.rstrip('\\\\/'), norm)).fetchall()",
+    "  paths = (ws.rstrip('\\\\/'), norm, sys.argv[4].rstrip('\\\\/'))",
+    "  rows = cur.execute(f\"SELECT id, {ts_expr}, COALESCE(cwd, ''), {title_expr} FROM threads WHERE archived = 0 {m_flt} AND rtrim(rtrim(cwd, '/'), '\\\\') IN (?, ?, ?) ORDER BY {ts_expr} DESC LIMIT 500\", paths).fetchall()",
     "conn.close()",
     "out = []",
     "for sid, ts, cwd_v, title in rows:",
     "  dt = datetime.datetime.fromtimestamp(ts).strftime('%m-%d %H:%M') if isinstance(ts, (int, float)) and ts > 0 else ''",
     "  out.append({'id': sid, 'time': dt, 'cwd': cwd_v or '', 'title': ' '.join(str(title or '').split())[:64] or sid[:12]})",
-    "print(json.dumps(out, ensure_ascii=False))",
+    "print(json.dumps(out))",
   ].join("\n");
   for (const pyBin of (process.platform === "win32" ? ["python", "python3"] : ["python3", "/usr/bin/python3"])) {
     try {
-      const res = execFileSync(pyBin, ["-c", pyCode, STATE_DB, workspacePath || "", mode], { encoding: "utf8", timeout: 3000, cwd: os.homedir() });
+      const res = execFileSync(pyBin, ["-c", pyCode, STATE_DB, workspacePath || "", mode, path.toNamespacedPath(workspacePath || "")], { encoding: "utf8", timeout: 3000, cwd: os.homedir() });
       return { sessions: JSON.parse(res.trim() || "[]") };
     } catch {}
   }
@@ -1150,6 +1155,7 @@ function readQuotaFromLatestRollout() {
   return null;
 }
 
+let desktopCodex;
 function resolveCodexBinary() {
   if (process.env.CODEX_BIN) {
     return process.env.CODEX_BIN;
@@ -1179,6 +1185,21 @@ function resolveCodexBinary() {
   for (const c of fallbacks) {
     try {
       if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {}
+  }
+  // Store 桌面版的 CLI 可能只在应用内部的 PATH 中可见。
+  if (process.platform === "win32") {
+    if (desktopCodex && fs.existsSync(desktopCodex)) return desktopCodex;
+    try {
+      const root = execFileSync("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "(Get-AppxPackage -Name OpenAI.Codex).InstallLocation",
+      ], { encoding: "utf8", windowsHide: true, timeout: 6000 }).trim();
+      const exe = path.join(root, "app", "resources", "codex.exe");
+      if (root && fs.existsSync(exe)) {
+        desktopCodex = exe;
+        return exe;
+      }
     } catch {}
   }
   return "codex";
@@ -1626,7 +1647,7 @@ function extractProjectCrossSessionMemory(workspace, excludeSessionId) {
     "        if len(items) >= 3: break",
     "    conn.close()",
     "  except Exception: pass",
-    "print(json.dumps(items, ensure_ascii=False))",
+    "print(json.dumps(items))",
   ].join("\n");
 
   const memDb = path.join(CODEX_DIR, "memories_1.sqlite");
