@@ -103,11 +103,17 @@ try {
   $unixPlaceholderRunner = "<USER_HOME>/.gemini/config/plugins/codex-collaborator/skills/codex/scripts/run-codex.sh"
   $winRunnerCmd = "$psExe -NoProfile -ExecutionPolicy Bypass -File `"$finalRunnerPath`""
 
+  # 仅在命令前缀说明处展开一次完整路径，避免重复路径挤占技能正文。
+  $skillContent = [regex]::Replace($skillContent, "(?m)^" + [regex]::Escape($unixPlaceholderRunner), "run-codex.ps1")
   $skillContent = $skillContent.Replace($unixPlaceholderRunner, $winRunnerCmd)
+  $skillContent = $skillContent.Replace('## Phase 0', "示例中的 run-codex.ps1 请替换为 Phase 3 所列的完整命令前缀。`n`n## Phase 0")
   $skillContent = $skillContent.Replace("<USER_HOME>", $TargetHome)
   $skillContent = $skillContent.Replace("run-codex.sh", "run-codex.ps1")
-  $skillContent = $skillContent.Replace("--model <model> --effort <effort> --tier <tier>", "-Model <model> -Effort <effort> -Tier <tier>")
-  $skillContent = $skillContent.Replace("``--model`` / ``--effort`` / ``--tier``", "``-Model`` / ``-Effort`` / ``-Tier``")
+  foreach ($paramName in "SessionTitle","Session","SyncRunId","RunId","ConvId","Status","Project","Turns","Prompt","Base","Model","Effort","Tier","Adversarial","Image","Schema","Structured","QuitAppOnLock","Worktree","DeleteBranch","NoIsolate","Last") {
+    $flag = ([regex]::Replace($paramName, '(?<!^)([A-Z])', '-$1')).ToLowerInvariant()
+    $skillContent = $skillContent.Replace("--$flag", "-$paramName")
+  }
+  $skillContent = $skillContent.Replace("--workspace", "-WorkspaceDir")
 
   [System.IO.File]::WriteAllText($skillFile, $skillContent, [System.Text.UTF8Encoding]::new($false))
 
