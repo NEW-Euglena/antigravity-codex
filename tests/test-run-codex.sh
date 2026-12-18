@@ -2530,6 +2530,72 @@ MOCK
   wait "$P1_PID" >/dev/null 2>&1 || true
 fi
 
+if command -v node >/dev/null 2>&1; then
+  echo "=== Test 34: Quota background live refresh & non-regression + auth not-logged-in priority ==="
+  Q_HOME="${TMP_ROOT}/quota_fresh_home"
+  Q_BIN="${TMP_ROOT}/quota_fresh_bin"
+  mkdir -p "${Q_HOME}/sessions/2026/12/12" "$Q_BIN"
+  cat > "${Q_HOME}/sessions/2026/12/12/rollout-old.jsonl" <<'JSONL'
+{"timestamp":"2026-12-12T01:02:06.570Z","payload":{"rate_limits":{"primary":{"used_percent":1,"window_minutes":10080,"resets_at":1797556564},"secondary":null,"plan_type":"prolite"}}}
+JSONL
+  cat > "${Q_BIN}/codex" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "login" && "${2:-}" == "status" ]]; then
+  echo "Not logged in"
+  exit 0
+fi
+if [[ "${1:-}" == "app-server" ]]; then
+  while IFS= read -r line; do
+    if [[ "$line" == *'"id":1'* ]]; then
+      echo '{"id":1,"result":{"serverInfo":{"name":"mock"}}}'
+    elif [[ "$line" == *'"id":2'* ]]; then
+      echo '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":1897656156},"secondary":null,"planType":"prolite"}}}'
+      exit 0
+    fi
+  done
+fi
+MOCK
+  chmod +x "${Q_BIN}/codex"
+  Q_TEST_OUT="$(CODEX_HOME="$Q_HOME" CODEX_BIN="${Q_BIN}/codex" node --input-type=module -e '
+    import fs from "node:fs";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const src = fs.readFileSync(process.argv[1], "utf8");
+    const tmpMod = path.join(process.argv[2], "server_quota_test.mjs");
+    fs.writeFileSync(tmpMod, src.replace(/\nstart\(\);\s*$/, "\nexport { getCodexQuota, checkCodexAuth, isQuotaNewerOrEqual };"));
+    const api = await import(pathToFileURL(tmpMod));
+    const first = await api.getCodexQuota(false);
+    let live = first.quota;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const next = await api.getCodexQuota(false);
+      if (next.quota && next.quota.source === "live") { live = next.quota; break; }
+    }
+    // Older rollout must NOT replace newer live snapshot
+    const oldRollout = { source: "rollout", sampled_at: Math.floor(Date.now() / 1000) - 3600 };
+    const newerLive = { source: "live", sampled_at: Math.floor(Date.now() / 1000) };
+    const allowDowngrade = api.isQuotaNewerOrEqual(oldRollout, newerLive);
+    // Auth check with exit 0 + "Not logged in" must still report loggedIn=false
+    await api.checkCodexAuth();
+    let auth = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      auth = await api.checkCodexAuth();
+      if (auth.checkedAt) break;
+    }
+    console.log(JSON.stringify({
+      liveSource: live && live.source,
+      liveRem: live && live.windows && live.windows[0] && live.windows[0].remaining_percent,
+      allowDowngrade,
+      authLoggedIn: auth && auth.loggedIn,
+    }));
+  ' "${REPO_ROOT}/plugin/sidecars/codex-console/server.mjs" "$TMP_ROOT" 2>/dev/null || true)"
+  assert_contains "Background live quota refresh upgrades stale rollout to live" '"liveSource":"live"' "$Q_TEST_OUT"
+  assert_contains "Background live quota refresh reflects reset 100%" '"liveRem":100' "$Q_TEST_OUT"
+  assert_contains "Older rollout never downgrades newer live quota" '"allowDowngrade":false' "$Q_TEST_OUT"
+  assert_contains "Exit-0 Not logged in still reports loggedIn=false" '"authLoggedIn":false' "$Q_TEST_OUT"
+fi
+
 echo ""
 echo "Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed."
 if [[ "$FAIL_COUNT" -ne 0 ]]; then

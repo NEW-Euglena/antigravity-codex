@@ -300,10 +300,10 @@ function refreshCodexAuthInBackground() {
       const res = await execAsync(codexBin, ["login", "status"]);
       const combined = [res.stdout, res.stderr].filter(Boolean).join(" ").trim();
       // 仅明确的未登录响应才显示登录提示，启动错误和超时单独报告。
-      if (res.ok) {
-        cachedAuth = { checkedAt: Date.now(), loggedIn: true, text: "已登录" };
-      } else if (/\bnot logged in\b/i.test(combined)) {
+      if (/\bnot logged in\b/i.test(combined)) {
         cachedAuth = { checkedAt: Date.now(), loggedIn: false, text: "请在终端运行 codex login" };
+      } else if (res.ok) {
+        cachedAuth = { checkedAt: Date.now(), loggedIn: true, text: "已登录" };
       } else {
         const text = res.code === "ENOENT" ? "未找到 Codex CLI，请检查 PATH 或 CODEX_BIN" : "无法检查 Codex CLI 登录状态，请运行 codex login status";
         cachedAuth = { checkedAt: Date.now(), loggedIn: null, text };
@@ -853,6 +853,11 @@ function readPickerOptions(forceFresh = false) {
       "tables = {r[0] for r in cur.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()}",
       "projects = []",
       "app_id_to_idx, legacy_id_to_idx, root_to_idx = {}, {}, {}",
+      "def norm_ws(p):",
+      "  s = (p or '')",
+      "  if s.startswith('\\\\\\\\?\\\\') and len(s) >= 6 and s[5] == ':': s = s[4:]",
+      "  s = s.rstrip('\\\\/')",
+      "  return os.path.normcase(s) if os.name == 'nt' else s",
       "if {'projects','project_roots'}.issubset(tables):",
       "  p_cols = {r[1] for r in cur.execute('PRAGMA table_info(projects)').fetchall()}",
       "  pr_cols = {r[1] for r in cur.execute('PRAGMA table_info(project_roots)').fetchall()}",
@@ -876,7 +881,11 @@ function readPickerOptions(forceFresh = false) {
       "    except Exception: pass",
       "    rp0 = rps[0]",
       "    root_to_idx[rp0.rstrip('\\\\/')] = idx",
-      "    try: root_to_idx[os.path.realpath(rp0).rstrip('\\\\/')] = idx",
+      "    root_to_idx[norm_ws(rp0)] = idx",
+      "    try:",
+      "      rp0_real = os.path.realpath(rp0)",
+      "      root_to_idx[rp0_real.rstrip('\\\\/')] = idx",
+      "      root_to_idx[norm_ws(rp0_real)] = idx",
       "    except Exception: pass",
       "for lid, aid in legacy_to_app.items():",
       "  if aid in app_id_to_idx: legacy_id_to_idx[lid] = app_id_to_idx[aid]",
@@ -910,16 +919,22 @@ function readPickerOptions(forceFresh = false) {
       "      pidx = app_id_to_idx.get(t_pid, legacy_id_to_idx.get(t_pid, -1))",
       "    if pidx < 0 and sid not in projectless:",
       "      n1 = (cwd_v or '').rstrip('\\\\/')",
-      "      try: n2 = os.path.realpath(cwd_v).rstrip('\\\\/') if cwd_v else ''",
-      "      except Exception: n2 = n1",
-      "      pidx = root_to_idx.get(n1, root_to_idx.get(n2, -1))",
-      "      if pidx < 0 and (not has_desktop_projects) and n1 and n1 not in ('/', home_raw, home_real) and n2 not in ('/', home_raw, home_real):",
-      "        pname = os.path.basename(n1) or n1",
+      "      n1_key = norm_ws(cwd_v)",
+      "      try: n2_raw = os.path.realpath(cwd_v) if cwd_v else ''",
+      "      except Exception: n2_raw = cwd_v or ''",
+      "      n2 = n2_raw.rstrip('\\\\/')",
+      "      n2_key = norm_ws(n2_raw)",
+      "      pidx = root_to_idx.get(n1, root_to_idx.get(n1_key, root_to_idx.get(n2, root_to_idx.get(n2_key, -1))))",
+      "      if pidx < 0 and (not has_desktop_projects) and n1_key and n1_key not in ('/', norm_ws(home_raw), norm_ws(home_real)) and n2_key not in ('/', norm_ws(home_raw), norm_ws(home_real)):",
+      "        display_path = n1[4:] if (n1.startswith('\\\\\\\\?\\\\') and len(n1) >= 6 and n1[5] == ':') else n1",
+      "        pname = os.path.basename(display_path) or display_path",
       "        if pname and not pname.endswith(':'):",
       "          pidx = len(projects)",
-      "          projects.append({'name': pname, 'path': n1, 'sessions': [], '_pos': pidx, '_latest': 0})",
+      "          projects.append({'name': pname, 'path': display_path, 'sessions': [], '_pos': pidx, '_latest': 0})",
       "          root_to_idx[n1] = pidx",
+      "          root_to_idx[n1_key] = pidx",
       "          if n2: root_to_idx[n2] = pidx",
+      "          if n2_key: root_to_idx[n2_key] = pidx",
       "    dt = datetime.datetime.fromtimestamp(ts).strftime('%m-%d %H:%M') if isinstance(ts, (int, float)) and ts > 0 else ''",
       "    item = {'id': sid, 'time': dt, 'cwd': cwd_v or '', 'title': ' '.join(str(title or '').split())[:64] or sid[:12]}",
       "    if pidx >= 0:",
@@ -1156,6 +1171,7 @@ function readQuotaFromLatestRollout() {
 }
 
 let desktopCodex;
+let desktopCodexCheckedAt = 0;
 function resolveCodexBinary() {
   if (process.env.CODEX_BIN) {
     return process.env.CODEX_BIN;
@@ -1190,17 +1206,20 @@ function resolveCodexBinary() {
   // Store 桌面版的 CLI 可能只在应用内部的 PATH 中可见。
   if (process.platform === "win32") {
     if (desktopCodex && fs.existsSync(desktopCodex)) return desktopCodex;
-    try {
-      const root = execFileSync("powershell.exe", [
-        "-NoProfile", "-NonInteractive", "-Command",
-        "(Get-AppxPackage -Name OpenAI.Codex).InstallLocation",
-      ], { encoding: "utf8", windowsHide: true, timeout: 6000 }).trim();
-      const exe = path.join(root, "app", "resources", "codex.exe");
-      if (root && fs.existsSync(exe)) {
-        desktopCodex = exe;
-        return exe;
-      }
-    } catch {}
+    if (Date.now() - desktopCodexCheckedAt >= 60_000) {
+      desktopCodexCheckedAt = Date.now();
+      try {
+        const root = execFileSync("powershell.exe", [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "(Get-AppxPackage -Name OpenAI.Codex).InstallLocation",
+        ], { encoding: "utf8", windowsHide: true, timeout: 6000 }).trim();
+        const exe = path.join(root, "app", "resources", "codex.exe");
+        if (root && fs.existsSync(exe)) {
+          desktopCodex = exe;
+          return exe;
+        }
+      } catch {}
+    }
   }
   return "codex";
 }
@@ -1219,6 +1238,7 @@ function queryCodexQuotaLive(timeoutMs = 6000) {
     try {
       proc = spawn(resolveCodexBinary(), ["app-server", "--listen", "stdio://"], {
         cwd: os.homedir(),
+        windowsHide: true,
         stdio: ["pipe", "pipe", "ignore"],
       });
     } catch {
@@ -1253,27 +1273,81 @@ function queryCodexQuotaLive(timeoutMs = 6000) {
   });
 }
 
+let quotaLiveInFlight = false;
+let quotaLiveCheckedAt = 0;
+const QUOTA_LIVE_TTL_MS = Number(process.env.CODEX_QUOTA_LIVE_TTL_MS) > 0
+  ? Number(process.env.CODEX_QUOTA_LIVE_TTL_MS)
+  : 300_000;
+
+function isQuotaNewerOrEqual(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const candTs = Number(candidate.sampled_at || 0);
+  const currTs = Number(current.sampled_at || 0);
+  if (candidate.source !== "live" && current.source === "live") {
+    return candTs > 0 && currTs > 0 && candTs > currTs;
+  }
+  if (candidate.source === "live" && current.source !== "live") {
+    return !currTs || !candTs || candTs >= currTs;
+  }
+  return candTs >= currTs;
+}
+
+function hasExpiredQuotaWindow(quota, nowSec) {
+  if (!quota || !Array.isArray(quota.windows)) return false;
+  return quota.windows.some((w) => Number(w && w.resets_at) > 0 && Number(w.resets_at) <= nowSec);
+}
+
+function refreshCodexQuotaInBackground() {
+  if (quotaLiveInFlight) return;
+  quotaLiveInFlight = true;
+  quotaLiveCheckedAt = Date.now();
+  (async () => {
+    try {
+      const live = await queryCodexQuotaLive();
+      if (live && isQuotaNewerOrEqual(live, cachedQuota.data)) {
+        cachedQuota = { checkedAt: Date.now(), data: live };
+      }
+    } catch {} finally {
+      quotaLiveInFlight = false;
+    }
+  })();
+}
+
 async function getCodexQuota(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && cachedQuota.data && now - cachedQuota.checkedAt < 60000) {
-    return { quota: cachedQuota.data, liveFailed: false };
-  }
+  const nowSec = Math.floor(now / 1000);
   if (forceRefresh) {
+    quotaLiveCheckedAt = now;
     const live = await queryCodexQuotaLive();
     if (live) {
       cachedQuota = { checkedAt: now, data: live };
       return { quota: live, liveFailed: false };
     }
-    const fallback = readQuotaFromLatestRollout() || cachedQuota.data;
+    const fromRollout = readQuotaFromLatestRollout();
+    const fallback = isQuotaNewerOrEqual(fromRollout, cachedQuota.data)
+      ? fromRollout
+      : (cachedQuota.data || fromRollout || null);
     if (fallback) {
       cachedQuota = { checkedAt: now, data: fallback };
     }
-    return { quota: fallback || null, liveFailed: true };
+    return { quota: fallback, liveFailed: true };
   }
-  const fromRollout = readQuotaFromLatestRollout();
-  if (fromRollout) {
-    cachedQuota = { checkedAt: now, data: fromRollout };
-    return { quota: fromRollout, liveFailed: false };
+  if (!cachedQuota.data || now - cachedQuota.checkedAt >= 60_000) {
+    const fromRollout = readQuotaFromLatestRollout();
+    if (fromRollout && isQuotaNewerOrEqual(fromRollout, cachedQuota.data)) {
+      cachedQuota = { checkedAt: now, data: fromRollout };
+    } else if (cachedQuota.data) {
+      cachedQuota = { checkedAt: now, data: cachedQuota.data };
+    }
+  }
+  const shouldRefreshLive = !quotaLiveInFlight && (
+    !quotaLiveCheckedAt ||
+    (now - quotaLiveCheckedAt >= QUOTA_LIVE_TTL_MS) ||
+    (cachedQuota.data && cachedQuota.data.source !== "live" && hasExpiredQuotaWindow(cachedQuota.data, nowSec) && now - quotaLiveCheckedAt >= 30_000)
+  );
+  if (shouldRefreshLive) {
+    refreshCodexQuotaInBackground();
   }
   return { quota: cachedQuota.data, liveFailed: false };
 }

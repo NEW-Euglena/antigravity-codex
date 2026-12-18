@@ -109,7 +109,7 @@ try {
   $skillContent = $skillContent.Replace('## Phase 0', "示例中的 run-codex.ps1 请替换为 Phase 3 所列的完整命令前缀。`n`n## Phase 0")
   $skillContent = $skillContent.Replace("<USER_HOME>", $TargetHome)
   $skillContent = $skillContent.Replace("run-codex.sh", "run-codex.ps1")
-  foreach ($paramName in "SessionTitle","Session","SyncRunId","RunId","ConvId","Status","Project","Turns","Prompt","Base","Model","Effort","Tier","Adversarial","Image","Schema","Structured","QuitAppOnLock","Worktree","DeleteBranch","NoIsolate","Last") {
+  foreach ($paramName in "SessionTitle","Session","SyncRunId","RunId","ConvId","Status","Project","Turns","Prompt","Base","Model","Effort","Tier","Adversarial","Image","Schema","Structured","QuitAppOnLock","Worktree","DeleteBranch","NoIsolate","Force","Last") {
     $flag = ([regex]::Replace($paramName, '(?<!^)([A-Z])', '-$1')).ToLowerInvariant()
     $skillContent = $skillContent.Replace("--$flag", "-$paramName")
   }
